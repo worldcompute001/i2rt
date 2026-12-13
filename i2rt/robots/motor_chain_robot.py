@@ -46,6 +46,8 @@ class JointStates:
     temp_mos: np.ndarray  # MOS temperature (float): Motor MOS temperature.
     temp_rotor: np.ndarray  # ROTOR temperature (float): Motor ROTOR temperature.
     timestamp: float
+    received_at_unix: tuple[float, ...] = ()
+    error_codes: tuple[int, ...] = ()
 
     def asdict(self) -> Dict[str, Any]:
         return {
@@ -54,6 +56,24 @@ class JointStates:
             "vel": self.vel.flatten().tolist(),
             "eff": self.eff.flatten().tolist(),
         }
+
+
+@dataclass(frozen=True)
+class JointSnapshot:
+    """Copied joint coordinates and per-motor local UNIX receipt times.
+
+    Positions are radians for arm joints and normalized closed=0/open=1 for
+    the gripper. These transforms assume valid motor mechanical zeros.
+    """
+
+    names: tuple[str, ...]
+    positions: tuple[float, ...]
+    received_at_unix: tuple[float, ...]
+    velocities: tuple[float, ...]
+    efforts: tuple[float, ...]
+    motor_temperatures: tuple[float, ...]
+    controller_temperatures: tuple[float, ...]
+    error_codes: tuple[int, ...]
 
 
 @dataclass
@@ -655,6 +675,11 @@ class MotorChainRobot(Robot):
             temp_mos=temp_mos,
             temp_rotor=temp_rotor,
             timestamp=timestamp,
+            received_at_unix=tuple(float(motor.timestamp) for motor in motor_state),
+            error_codes=tuple(
+                int(motor.error_code, 16) if isinstance(motor.error_code, str) else motor.error_code
+                for motor in motor_state
+            ),
         )
 
     def _compute_gravity_compensation(self, joint_state: Optional[Dict[str, np.ndarray]]) -> np.ndarray:
@@ -765,6 +790,30 @@ class MotorChainRobot(Robot):
             return None
         return float(np.clip(states[0].gripper_pos, 0.0, 1.0))
 
+    def control_running(self) -> bool:
+        """Return whether both the model update and CAN loops are running."""
+        return self._server_thread.is_alive() and self.motor_chain.running
+
+    def get_joint_snapshot(self) -> JointSnapshot:
+        """Copy the current state without I/O or changing control mode.
+
+        Returns:
+            Immutable coordinates with their original per-motor receipt times.
+            A stopped loop retains old timestamps; it never restamps cached data.
+        """
+        with self._state_lock:
+            state = self._joint_state
+            return JointSnapshot(
+                names=tuple(state.names),
+                positions=tuple(float(value) for value in state.pos),
+                received_at_unix=state.received_at_unix,
+                velocities=tuple(float(value) for value in state.vel),
+                efforts=tuple(float(value) for value in state.eff),
+                motor_temperatures=tuple(float(value) for value in state.temp_rotor),
+                controller_temperatures=tuple(float(value) for value in state.temp_mos),
+                error_codes=state.error_codes,
+            )
+
     def get_observations(self) -> Dict[str, np.ndarray]:
         """Get the current observations of the robot.
 
@@ -826,7 +875,7 @@ class MotorChainRobot(Robot):
             self.motor_chain.close()
         finally:
             self.stop_mcap_recording()
-        print("Robot closed with all torques set to zero.")
+        logger.info("Robot connection closed")
 
     def update_kp_kd(self, kp: np.ndarray, kd: np.ndarray) -> None:
         assert kp.shape == self._kp.shape == kd.shape

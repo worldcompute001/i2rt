@@ -4,6 +4,7 @@ from typing import Any, List, Optional
 
 import can
 
+from i2rt.motor_drivers import can_interface
 from i2rt.motor_drivers.can_interface import open_can_bus
 
 
@@ -14,8 +15,9 @@ class RawCanInterface:
         bustype: str = "pcan",
         bitrate: int = 1000000,
         name: str = "default_can_interface",
+        bus_factory: Optional[can_interface.BusFactory] = None,
     ):
-        self.bus = open_can_bus(channel, bustype, bitrate)
+        self.bus = bus_factory() if bus_factory is not None else open_can_bus(channel, bustype, bitrate)
         self.busstate = self.bus.state
         self.name = name
 

@@ -9,6 +9,7 @@ import can
 import numpy as np
 import tyro
 
+from i2rt.motor_drivers import can_interface
 from i2rt.motor_drivers.can_interface import ETHERCAT_CHANNEL_PREFIX, CanInterface
 from i2rt.motor_drivers.motor_check import run_startup_checks
 from i2rt.motor_drivers.utils import (
@@ -157,6 +158,7 @@ class DMSingleMotorCanInterface(CanInterface):
         receive_mode: ReceiveMode = ReceiveMode.p16,
         name: str = "default_can_DM_interface",
         use_buffered_reader: bool = False,
+        bus_factory: Optional[can_interface.BusFactory] = None,
     ):
         if channel.startswith(ETHERCAT_CHANNEL_PREFIX):
             # The EtherCAT-to-CAN board passes only replies carrying the id its slot sent, so a motor
@@ -164,7 +166,8 @@ class DMSingleMotorCanInterface(CanInterface):
             # reply, and a motor_on that sent ENABLE then raises before motor_off, leaving it enabled.
             receive_mode = ReceiveMode.same
         super().__init__(
-            channel, bustype, bitrate, receive_mode=receive_mode, name=name, use_buffered_reader=use_buffered_reader
+            channel, bustype, bitrate, receive_mode=receive_mode, name=name, use_buffered_reader=use_buffered_reader,
+            bus_factory=bus_factory,
         )
         self.control_mode = control_mode
         self.cmd_idoffset = ControlMode.get_id_offset(self.control_mode)
@@ -174,7 +177,7 @@ class DMSingleMotorCanInterface(CanInterface):
         """Calculate the Control Frame ID for a given motor."""
         return self.cmd_idoffset + motor_id
 
-    def motor_on(self, motor_id: int, motor_type: str) -> None:
+    def motor_on(self, motor_id: int, motor_type: str, *, clear_faults: bool = True) -> FeedbackFrameInfo:
         """Turn on the motor.
 
         Args:
@@ -188,6 +191,8 @@ class DMSingleMotorCanInterface(CanInterface):
         # dummy motor type just check motor status
         motor_info = self.parse_recv_message(message, MotorType.DM4310, ignore_error=True)
         if int(motor_info.error_code, 16) != MotorErrorCode.normal:
+            if not clear_faults:
+                raise RuntimeError(f"Motor {motor_id} failed to enable: {motor_info.error_message}")
             while int(motor_info.error_code, 16) != MotorErrorCode.normal:
                 logger.info(f"motor {motor_id} error: {motor_info.error_message}")
                 self.clean_error(motor_id=motor_id)
@@ -218,15 +223,18 @@ class DMSingleMotorCanInterface(CanInterface):
                 )
         # message = self._send_message_get_response(id, data)
 
-    def motor_off(self, motor_id: int) -> None:
+    def motor_off(self, motor_id: int, *, verify_disabled: bool = False) -> None:
         """Turn off the motor.
 
         Args:
             motor_id (int): The ID of the motor to turn off.
+            verify_disabled: Require a matching disabled feedback frame.
         """
         id = self._get_frame_id(motor_id)
         data = DM_DISABLE
         message = self._send_message_get_response(id, motor_id, data)
+        if verify_disabled and (len(message.data) != 8 or message.data[0] != motor_id):
+            raise RuntimeError(f"Motor {motor_id} did not report disabled state")
 
     def save_zero_position(self, motor_id: int) -> None:
         """Save the current position as zero position.
@@ -390,6 +398,9 @@ class DMChainCanInterface(MotorChain):
         check_motor_config: bool = False,  # repair CTRL_MODE and compare PMAX/VMAX/TMAX; writes Flash
         loop_critical_motor_ids: Optional[Sequence[int]] = None,  # motors whose feedback the caller's loop acts on
         expected_registers: Optional[Mapping[int, Mapping[str, float]]] = None,  # {can_id: {reg: value}}, config check
+        bus_factory: Optional[can_interface.BusFactory] = None,
+        repair_motor_config: bool = True,
+        managed_gravity: bool = False,
         loop_sleep_s: float = 0.0005,  # per-cycle GIL-yield sleep in the read loop; lower shortens the read cycle, so a waiting writer gets command_lock sooner
     ):
         assert not use_buffered_reader, (
@@ -425,13 +436,16 @@ class DMChainCanInterface(MotorChain):
             loop_critical_motor_ids=loop_critical_motor_ids,
             # Stated rather than defaulted: this is the path that is about to run the chain, and a motor
             # left in the wrong mode cannot be commanded at all. --survey-only is the caller that says False.
-            repair=True,
+            repair=repair_motor_config,
+            bus_factory=bus_factory,
             expected_registers=expected_registers,
         )
-        if "can" in channel:
+        if bus_factory is not None or "can" in channel:
             self.motor_interface = DMSingleMotorCanInterface(
                 channel=channel,
                 bustype="socketcan",
+                bus_factory=bus_factory,
+                bitrate=bitrate,
                 receive_mode=receive_mode,
                 name=motor_chain_name,
                 control_mode=control_mode,
@@ -467,27 +481,34 @@ class DMChainCanInterface(MotorChain):
         self.same_bus_device_states = None
         self.same_bus_device_lock = threading.Lock()
 
-        with self.same_bus_device_lock:
-            if get_same_bus_device_driver is not None:
-                self.same_bus_device_driver = get_same_bus_device_driver(self.motor_interface)
-            else:
-                self.same_bus_device_driver = None
+        self._managed_gravity = managed_gravity
+        self._attempted_ids: list[int] = []
+        try:
+            with self.same_bus_device_lock:
+                if get_same_bus_device_driver is not None:
+                    self.same_bus_device_driver = get_same_bus_device_driver(self.motor_interface)
+                else:
+                    self.same_bus_device_driver = None
 
-            if self.same_bus_device_driver is not None:
-                drained = self.motor_interface._drain_bus(timeout_s=0.2)
-                if drained:
-                    logger.info(f"Drained {drained} stale frames before motor bring-up")
+                if self.same_bus_device_driver is not None:
+                    drained = self.motor_interface._drain_bus(timeout_s=0.2)
+                    if drained:
+                        logger.info(f"Drained {drained} stale frames before motor bring-up")
 
-            self.absolute_positions = None
-            self._motor_on()
-        starting_command = [MotorCmd() for _ in self.state]
-        logger.info(f"Initializing motorchain with starting command: {starting_command}")
-        self.commands = starting_command
-        self.command_lock = threading.RLock()
+                self.absolute_positions = None
+                self._motor_on()
+            starting_command = [MotorCmd() for _ in self.state]
+            logger.info(f"Initializing motorchain with starting command: {starting_command}")
+            self.commands = starting_command
+            self.command_lock = threading.RLock()
 
-        self.start_thread_flag = False
-        if start_thread:
-            self.start_thread()
+            self.start_thread_flag = False
+            if start_thread:
+                self.start_thread()
+        except BaseException:
+            if managed_gravity:
+                self.close()
+            raise
 
     @property
     def comm_freq(self) -> float:
@@ -545,7 +566,11 @@ class DMChainCanInterface(MotorChain):
         for motor_id, motor_type in self.motor_list:
             logger.info(f"Turning on motor_id: {motor_id}, motor_type: {motor_type}")
             time.sleep(0.003)
-            motor_feedback.append(self.motor_interface.motor_on(motor_id, motor_type))
+            if self._managed_gravity:
+                self._attempted_ids.append(motor_id)
+                motor_feedback.append(self.motor_interface.motor_on(motor_id, motor_type, clear_faults=False))
+            else:
+                motor_feedback.append(self.motor_interface.motor_on(motor_id, motor_type))
         self._update_absolute_positions(motor_feedback)
         self.state = motor_feedback
         self.running = True
@@ -783,7 +808,22 @@ class DMChainCanInterface(MotorChain):
         self.running = False
         if hasattr(self, "_control_thread") and self._control_thread.is_alive():
             self._control_thread.join(timeout=2.0)
-        self.motor_interface.close()
+        failed = []
+        try:
+            if self._managed_gravity:
+                if hasattr(self, "_control_thread") and self._control_thread.is_alive():
+                    raise RuntimeError("CAN loop did not stop; motor disable unconfirmed")
+                while self._attempted_ids:
+                    motor_id = self._attempted_ids.pop()
+                    try:
+                        self.motor_interface.motor_off(motor_id, verify_disabled=True)
+                    except Exception:
+                        logger.exception("Motor %d disable failed", motor_id)
+                        failed.append(motor_id)
+        finally:
+            self.motor_interface.close()
+        if failed:
+            raise RuntimeError(f"Motor disable unconfirmed for {failed}")
 
 
 class MultiDMChainCanInterface(MotorChain):

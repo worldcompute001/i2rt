@@ -1,3 +1,4 @@
+import collections.abc
 import logging
 import time
 from typing import List, Optional
@@ -7,6 +8,8 @@ import can
 from i2rt.motor_drivers.utils import ReceiveMode
 
 logger = logging.getLogger(__name__)
+
+BusFactory = collections.abc.Callable[[], can.BusABC]
 
 ETHERCAT_CHANNEL_PREFIX = "ecat:"
 
@@ -33,9 +36,10 @@ class CanInterface:
         name: str = "default_can_interface",
         receive_mode: ReceiveMode = ReceiveMode.p16,
         use_buffered_reader: bool = False,
+        bus_factory: Optional[BusFactory] = None,
     ):
         self.channel = channel
-        self.bus = open_can_bus(channel, bustype, bitrate)
+        self.bus = bus_factory() if bus_factory is not None else open_can_bus(channel, bustype, bitrate)
         self.busstate = self.bus.state
         self.name = name
         self.receive_mode = receive_mode

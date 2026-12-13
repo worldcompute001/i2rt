@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from i2rt.motor_drivers import can_interface
 from i2rt.motor_drivers.can_interface import ETHERCAT_CHANNEL_PREFIX
 from i2rt.motor_drivers.dm_driver import (
     CanInterface,
@@ -323,6 +324,9 @@ def get_yam_robot(
     use_coulomb_friction: bool = False,
     control_mode: ArmControlMode = "pd",
     ethercat_bus: Optional[Any] = None,
+    can_bus_factory: Optional[can_interface.BusFactory] = None,
+    repair_motor_config: bool = True,
+    arm_only_gravity: bool = False,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -355,9 +359,23 @@ def get_yam_robot(
             tracks the tool pose of the commanded joints and reaches the joints themselves only
             through the nullspace, so from a singular pose -- the hanging home pose is one -- it
             can settle in another IK branch with the tool where it was sent.
+        can_bus_factory: Optional opener used by startup checks and control, sequentially.
+            Each returned bus is owned and closed by I2RT. Construction enables motors.
+        arm_only_gravity: Retain the stock gripper model but exclude its actuator,
+            calibration and commands from the gravity-only arm chain.
+        repair_motor_config: Whether startup may persist control-mode repairs.
         ethercat_bus: this arm's slice of an EtherCAT master shared with other arms, for an
             ``ecat:`` channel; :func:`get_yam_robots` opens it, after this arm's startup checks.
     """
+    if arm_only_gravity and (
+        arm_type != ArmType.YAM or gripper_type != GripperType.LINEAR_4310
+        or not zero_gravity_mode or repair_motor_config or enable_auto_recovery
+        or can_bus_factory is None or gripper_limits_override is not None
+    ):
+        raise ValueError("Arm-only gravity requires stock YAM, explicit CAN and no recovery or repair")
+    if can_bus_factory is not None and (sim or channel.startswith(ETHERCAT_CHANNEL_PREFIX)
+                                       or arm_type == ArmType.NO_ARM or gripper_type.is_teaching_handle):
+        raise ValueError("can_bus_factory supports real CAN arms with motor grippers only")
     if control_mode != "pd":
         if arm_type not in (ArmType.YAM_7DOF_LEFT, ArmType.YAM_7DOF_RIGHT):
             raise ValueError(f"control_mode={control_mode!r} needs a 7-DOF arm; {arm_type.value} takes only 'pd'")
@@ -384,7 +402,7 @@ def get_yam_robot(
         )
 
     with_teaching_handle = gripper_type.is_teaching_handle
-    with_gripper = not with_teaching_handle and gripper_type != GripperType.NO_GRIPPER
+    with_gripper = not arm_only_gravity and not with_teaching_handle and gripper_type != GripperType.NO_GRIPPER
 
     hw = _load_arm_config(arm_type)
     effective_gravity_comp = hw.gravity_comp_factor if gravity_comp_factor is None else gravity_comp_factor
@@ -404,7 +422,7 @@ def get_yam_robot(
     joint_limits = all_joint_limits[:n_arm_joints]
 
     # Build mutable lists from the frozen arm config, then extend for gripper.
-    motor_list = _yam_motor_list(arm_type, gripper_type)
+    motor_list = _yam_motor_list(arm_type, GripperType.NO_GRIPPER if arm_only_gravity else gripper_type)
     directions = list(hw.directions)
     kp = hw.kp.copy()
     kd = hw.kd.copy()
@@ -517,6 +535,9 @@ def get_yam_robot(
             directions,
             channel,
             motor_chain_name="yam_real",
+            bus_factory=can_bus_factory,
+            repair_motor_config=repair_motor_config,
+            managed_gravity=arm_only_gravity,
             receive_mode=ReceiveMode.p16,
             start_thread=False,
             get_same_bus_device_driver=get_encoder_chain if with_teaching_handle else None,
@@ -529,84 +550,90 @@ def get_yam_robot(
             # The arm config's motor_registers (e.g. KT_Value/GREF on a 7-DOF arm); arm motors only.
             expected_registers=hw.motor_registers,
         )
-    motor_states = motor_chain.read_states()
-    logger.debug(f"motor_states: {motor_states}")
+    try:
+        motor_states = motor_chain.read_states()
+        logger.debug(f"motor_states: {motor_states}")
 
-    logger.info(f"current_pos: {[m.pos for m in motor_states]}")
-    for idx, state in enumerate(motor_states):
-        step = wrap_around_offset(state.pos, motor_chain.motor_direction[idx])
-        if step:
-            logger.info(f"motor {idx} pos={state.pos:.3f}, offset {step:+.3f}")
-            motor_chain.motor_offset[idx] += step
+        logger.info(f"current_pos: {[m.pos for m in motor_states]}")
+        for idx, state in enumerate(motor_states):
+            step = wrap_around_offset(state.pos, motor_chain.motor_direction[idx])
+            if step:
+                logger.info(f"motor {idx} pos={state.pos:.3f}, offset {step:+.3f}")
+                motor_chain.motor_offset[idx] += step
 
-    logger.info(f"adjusted motor_offsets: {motor_chain.motor_offset.tolist()}")
+        logger.info(f"adjusted motor_offsets: {motor_chain.motor_offset.tolist()}")
 
-    # Start the control thread with corrected offsets. The EtherCAT master has cycled since it opened.
-    if not ethercat:
-        motor_chain.start_thread()
-    logger.info(f"YAM initial motor_states: {motor_chain.read_states()}")
+        # Start the control thread with corrected offsets. The EtherCAT master has cycled since it opened.
+        if not ethercat:
+            motor_chain.start_thread()
+        logger.info(f"YAM initial motor_states: {motor_chain.read_states()}")
 
-    if control_mode != "pd":
-        # MotorChainRobot's startup check, which a wrong zero offset trips: refuse before any
-        # gravity torque is computed at a pose the arm is not in. A linkage joint reads its motor's angle.
-        q = np.array([m.pos for m in motor_chain.read_states()[:n_arm_joints]])
-        for idx, linkage in hw.transmissions.items():
-            q[idx] = linkage.joint_from_motor(q[idx])
-        outside = (q < joint_limits[:, 0]) | (q > joint_limits[:, 1])
-        if outside.any():
-            motor_chain.close()
-            raise RuntimeError(
-                f"joints {(np.flatnonzero(outside) + 1).tolist()} start outside their limits at q={np.round(q, 3)}: "
-                "the motor zero offsets are wrong. Move the arm to zero and power-cycle, or re-zero the motors."
+        if control_mode != "pd":
+            # MotorChainRobot's startup check, which a wrong zero offset trips: refuse before any
+            # gravity torque is computed at a pose the arm is not in. A linkage joint reads its motor's angle.
+            q = np.array([m.pos for m in motor_chain.read_states()[:n_arm_joints]])
+            for idx, linkage in hw.transmissions.items():
+                q[idx] = linkage.joint_from_motor(q[idx])
+            outside = (q < joint_limits[:, 0]) | (q > joint_limits[:, 1])
+            if outside.any():
+                motor_chain.close()
+                raise RuntimeError(
+                    f"joints {(np.flatnonzero(outside) + 1).tolist()} start outside their limits at q={np.round(q, 3)}: "
+                    "the motor zero offsets are wrong. Move the arm to zero and power-cycle, or re-zero the motors."
+                )
+            if with_gripper and gripper_limits is None:
+                # As MotorChainRobot does, before any control loop runs: the arm hangs on this PD hold.
+                gripper_limits = np.array(
+                    detect_gripper_limits(motor_chain, gripper_index=n_arm_joints, hold_kp=kp, hold_kd=kd)
+                )
+            return _get_arm7_osc_robot(
+                motor_chain,
+                model_path,
+                control_mode,
+                motor_list,
+                effective_gravity_comp,
+                gripper_limits,
+                kp[-1] if with_gripper else 0.0,
+                kd[-1] if with_gripper else 0.0,
+                transmissions=hw.transmissions,
+                zero_gravity_mode=zero_gravity_mode,
+                joint_state_saver_factory=joint_state_saver_factory,
+                osc_params=hw.osc,
             )
-        if with_gripper and gripper_limits is None:
-            # As MotorChainRobot does, before any control loop runs: the arm hangs on this PD hold.
-            gripper_limits = np.array(
-                detect_gripper_limits(motor_chain, gripper_index=n_arm_joints, hold_kp=kp, hold_kd=kd)
-            )
-        return _get_arm7_osc_robot(
-            motor_chain,
-            model_path,
-            control_mode,
-            motor_list,
-            effective_gravity_comp,
-            gripper_limits,
-            kp[-1] if with_gripper else 0.0,
-            kd[-1] if with_gripper else 0.0,
-            transmissions=hw.transmissions,
+
+        get_robot = partial(
+            MotorChainRobot,
+            motor_chain=motor_chain,
+            xml_path=model_path,
+            use_gravity_comp=True,
+            gravity_comp_factor=effective_gravity_comp,
+            joint_limits=joint_limits,
+            kp=kp,
+            kd=kd,
+            grav_comp_kd=grav_comp_kd,
+            coulomb_friction=coulomb_friction,
+            use_coulomb_friction=use_coulomb_friction,
             zero_gravity_mode=zero_gravity_mode,
+            # Both on the shared builder, so a gripperless arm (no_gripper, a teaching handle) keeps its
+            # identity and its linkages too -- dropping them silently runs a linkage joint as direct drive.
+            arm_type=arm_type,
+            transmissions=hw.transmissions,
             joint_state_saver_factory=joint_state_saver_factory,
-            osc_params=hw.osc,
+            motor_command_callback=motor_command_callback,
+            set_realtime_and_pin_callback=set_realtime_and_pin_callback,
         )
 
-    get_robot = partial(
-        MotorChainRobot,
-        motor_chain=motor_chain,
-        xml_path=model_path,
-        use_gravity_comp=True,
-        gravity_comp_factor=effective_gravity_comp,
-        joint_limits=joint_limits,
-        kp=kp,
-        kd=kd,
-        grav_comp_kd=grav_comp_kd,
-        coulomb_friction=coulomb_friction,
-        use_coulomb_friction=use_coulomb_friction,
-        zero_gravity_mode=zero_gravity_mode,
-        # Both on the shared builder, so a gripperless arm (no_gripper, a teaching handle) keeps its
-        # identity and its linkages too -- dropping them silently runs a linkage joint as direct drive.
-        arm_type=arm_type,
-        transmissions=hw.transmissions,
-        joint_state_saver_factory=joint_state_saver_factory,
-        motor_command_callback=motor_command_callback,
-        set_realtime_and_pin_callback=set_realtime_and_pin_callback,
-    )
+        if with_gripper:
+            return get_robot(
+                gripper_index=n_arm_joints,
+                gripper_limits=gripper_limits,
+                enable_gripper_calibration=gripper_needs_cal,
+                gripper_type=gripper_type,
+                limit_gripper_force=50.0,
+            )
+        return get_robot()
 
-    if with_gripper:
-        return get_robot(
-            gripper_index=n_arm_joints,
-            gripper_limits=gripper_limits,
-            enable_gripper_calibration=gripper_needs_cal,
-            gripper_type=gripper_type,
-            limit_gripper_force=50.0,
-        )
-    return get_robot()
+    except BaseException:
+        # Initialization may fail after the motor thread has started.
+        motor_chain.close()
+        raise

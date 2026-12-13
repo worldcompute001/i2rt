@@ -1,4 +1,6 @@
+import dataclasses
 import logging
+import math
 import xml.etree.ElementTree as ET
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -45,14 +47,8 @@ def wrap_around_offset(pos: float, direction: int) -> float:
     return round(pos / (2 * np.pi)) * 2 * np.pi * direction
 
 
-def _load_joint_limits_from_xml(*xml_paths: str) -> np.ndarray:
-    """Parse joint limits (range attributes) from one or more XML files.
-
-    Collects all ``<joint name="jointN" range="lo hi">`` elements across the
-    given XML files.  Returns an (N, 2) array of [lower, upper] limits,
-    ordered by joint name (joint1, joint2, ...).  Duplicate joint names are
-    ignored (first occurrence wins).
-    """
+def _joint_ranges(*xml_paths: str) -> list[tuple[str, float, float]]:
+    """Read named MJCF bounds in model order, keeping the first occurrence."""
     seen: set[str] = set()
     joints: list[tuple[str, float, float]] = []
     for xml_path in xml_paths:
@@ -67,6 +63,12 @@ def _load_joint_limits_from_xml(*xml_paths: str) -> np.ndarray:
                 joints.append((name, lo, hi))
                 seen.add(name)
 
+    return joints
+
+
+def _load_joint_limits_from_xml(*xml_paths: str) -> np.ndarray:
+    """Return lower and upper bounds in the same model order as the motor chain."""
+    joints = _joint_ranges(*xml_paths)
     limits = np.array([[lo, hi] for _, lo, hi in joints])
     logger.info(f"  joint limits ({len(joints)} joints):")
     for name, lo, hi in joints:
@@ -255,6 +257,46 @@ def _yam_motor_list(arm_type: ArmType, gripper_type: GripperType) -> List[list]:
         # arm with seven joints has taken that id already and declares its own.
         motor_list.append([hw.gripper_can_id, gripper_type.get_motor_type(arm_type)])
     return motor_list
+
+
+@dataclasses.dataclass(frozen=True)
+class YamJointMetadata:
+    """Stock YAM motor mapping and model bounds, independent of a live robot.
+
+    Attributes:
+        name: Model joint name or gripper.
+        motor_id: Configured CAN address.
+        motor_type: Configured Damiao model.
+        position_range: Radian bounds for an arm joint, absent for the linear gripper.
+    """
+
+    name: str
+    motor_id: int
+    motor_type: str
+    position_range: tuple[float, float] | None
+
+
+def get_yam_model_metadata() -> tuple[YamJointMetadata, ...]:
+    """Load the standard six-axis YAM with the linear 4310 gripper without CAN.
+
+    Returns:
+        Ordered immutable records from the same model and motor list as the factory.
+
+    Raises:
+        ValueError: If the model layout or angular bounds are inconsistent.
+    """
+    motors = _yam_motor_list(ArmType.YAM, GripperType.LINEAR_4310)
+    ranges = _joint_ranges(ArmType.YAM.get_xml_path())
+    if len(motors) != 7 or len(ranges) != 6:
+        raise ValueError("Expected six arm joints and one gripper motor")
+    rows: list[YamJointMetadata] = []
+    for index, (name, lower, upper) in enumerate(ranges):
+        if name != f"joint{index + 1}" or not (math.isfinite(lower) and math.isfinite(upper) and lower < upper):
+            raise ValueError(f"Invalid YAM model joint {name}")
+        motor_id, motor_type = motors[index]
+        rows.append(YamJointMetadata(name, motor_id, motor_type, (lower, upper)))
+    rows.append(YamJointMetadata("gripper", motors[-1][0], motors[-1][1], None))
+    return tuple(rows)
 
 
 def get_yam_robots(arms: Sequence[Dict[str, Any]], **common: Any) -> List["Robot"]:

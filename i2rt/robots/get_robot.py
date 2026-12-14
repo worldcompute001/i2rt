@@ -369,6 +369,7 @@ def get_yam_robot(
     can_bus_factory: Optional[can_interface.BusFactory] = None,
     repair_motor_config: bool = True,
     arm_only_gravity: bool = False,
+    arm_only_position: bool = False,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -405,16 +406,20 @@ def get_yam_robot(
             Each returned bus is owned and closed by I2RT. Construction enables motors.
         arm_only_gravity: Retain the stock gripper model but exclude its actuator,
             calibration and commands from the gravity-only arm chain.
+        arm_only_position: Exclude motor 7 and start native PD hold with zero_gravity_mode=False.
         repair_motor_config: Whether startup may persist control-mode repairs.
         ethercat_bus: this arm's slice of an EtherCAT master shared with other arms, for an
             ``ecat:`` channel; :func:`get_yam_robots` opens it, after this arm's startup checks.
     """
-    if arm_only_gravity and (
+    if (arm_only_gravity and not zero_gravity_mode) or (arm_only_position and zero_gravity_mode):
+        raise ValueError("Arm-only mode conflicts with zero_gravity_mode")
+    arm_only = arm_only_gravity or arm_only_position
+    if arm_only and (
         arm_type != ArmType.YAM or gripper_type != GripperType.LINEAR_4310
-        or not zero_gravity_mode or repair_motor_config or enable_auto_recovery
+        or repair_motor_config or enable_auto_recovery
         or can_bus_factory is None or gripper_limits_override is not None
     ):
-        raise ValueError("Arm-only gravity requires stock YAM, explicit CAN and no recovery or repair")
+        raise ValueError("Arm-only control requires stock YAM, explicit CAN and no recovery or repair")
     if can_bus_factory is not None and (sim or channel.startswith(ETHERCAT_CHANNEL_PREFIX)
                                        or arm_type == ArmType.NO_ARM or gripper_type.is_teaching_handle):
         raise ValueError("can_bus_factory supports real CAN arms with motor grippers only")
@@ -444,7 +449,7 @@ def get_yam_robot(
         )
 
     with_teaching_handle = gripper_type.is_teaching_handle
-    with_gripper = not arm_only_gravity and not with_teaching_handle and gripper_type != GripperType.NO_GRIPPER
+    with_gripper = not arm_only and not with_teaching_handle and gripper_type != GripperType.NO_GRIPPER
 
     hw = _load_arm_config(arm_type)
     effective_gravity_comp = hw.gravity_comp_factor if gravity_comp_factor is None else gravity_comp_factor
@@ -464,7 +469,7 @@ def get_yam_robot(
     joint_limits = all_joint_limits[:n_arm_joints]
 
     # Build mutable lists from the frozen arm config, then extend for gripper.
-    motor_list = _yam_motor_list(arm_type, GripperType.NO_GRIPPER if arm_only_gravity else gripper_type)
+    motor_list = _yam_motor_list(arm_type, GripperType.NO_GRIPPER if arm_only else gripper_type)
     directions = list(hw.directions)
     kp = hw.kp.copy()
     kd = hw.kd.copy()
@@ -579,7 +584,7 @@ def get_yam_robot(
             motor_chain_name="yam_real",
             bus_factory=can_bus_factory,
             repair_motor_config=repair_motor_config,
-            managed_gravity=arm_only_gravity,
+            managed_gravity=arm_only,
             receive_mode=ReceiveMode.p16,
             start_thread=False,
             get_same_bus_device_driver=get_encoder_chain if with_teaching_handle else None,

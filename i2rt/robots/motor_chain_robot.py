@@ -321,6 +321,7 @@ class MotorChainRobot(Robot):
             time.sleep(0.05)
             self._joint_state = self._motor_state_to_joint_state(self.motor_chain.read_states())
         self._commands = JointCommands.init_all_zero(len(motor_chain))
+        self._startup_target = None
         if zero_gravity_mode:
             self._commands.kd = self._grav_comp_kd.copy()
         else:
@@ -329,6 +330,7 @@ class MotorChainRobot(Robot):
             # ignores a position target at kp=0 -- but the arm was briefly unheld, carried only by
             # gravity comp, until the post-start command landed a few milliseconds later. The state is
             # in joint space, so it is converted back to motor angles like any other command.
+            self._startup_target = tuple(float(angle) for angle in self._joint_state.pos)
             self._commands.pos = self._joint_to_motor_pos(
                 self.remapper.to_robot_joint_pos_space(self._joint_state.pos)
             )
@@ -402,6 +404,7 @@ class MotorChainRobot(Robot):
             "coulomb_friction": self._coulomb_friction,
             "use_coulomb_friction": self.use_coulomb_friction,
             "joint_limits": self._joint_limits,
+            "startup_target": self._startup_target,
             "gripper_limits": self._gripper_limits,
             "gravity_comp_factor": self.gravity_comp_factor,
             "gripper_index": self._gripper_index,

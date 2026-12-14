@@ -857,8 +857,23 @@ class MotorChainRobot(Robot):
         """Exit the runtime context related to this object."""
         self.close()
 
-    def move_joints(self, target_joint_positions: np.ndarray, time_interval_s: float = 2.0) -> None:
-        """Move the robot to a given joint positions."""
+    def move_joints(
+        self,
+        target_joint_positions: np.ndarray,
+        time_interval_s: float = 2.0,
+        *,
+        dispatch: Optional[Callable[[np.ndarray, float], None]] = None,
+        interrupt: Optional[threading.Event] = None,
+    ) -> None:
+        """Linearly interpolate from the measured pose to a joint target.
+
+        Args:
+            target_joint_positions: Goal in joint order.
+            time_interval_s: Interpolation duration in seconds.
+            dispatch: Optional synchronous replacement for command_joint_pos.
+                Receives each target and its interpolation fraction. Errors propagate.
+            interrupt: End interpolation early when set. The last command remains active.
+        """
         with self._state_lock:
             current_pos = self._joint_state.pos
         assert len(current_pos) == len(target_joint_positions)
@@ -866,8 +881,16 @@ class MotorChainRobot(Robot):
         for i in range(steps + 1):
             alpha = i / steps  # Interpolation factor
             target_pos = (1 - alpha) * current_pos + alpha * target_joint_positions  # Linear interpolation
-            self.command_joint_pos(target_pos)
-            time.sleep(time_interval_s / steps)
+            if interrupt is not None and interrupt.is_set():
+                return
+            if dispatch is None:
+                self.command_joint_pos(target_pos)
+            else:
+                dispatch(target_pos, alpha)
+            if interrupt is None:
+                time.sleep(time_interval_s / steps)
+            elif i < steps and interrupt.wait(time_interval_s / steps):
+                return
 
     def close(self) -> None:
         """Safely close the robot by setting all torques to zero."""

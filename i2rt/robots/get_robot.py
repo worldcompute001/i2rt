@@ -370,6 +370,7 @@ def get_yam_robot(
     repair_motor_config: bool = True,
     arm_only_gravity: bool = False,
     arm_only_position: bool = False,
+    managed_gripper: bool = False,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -407,6 +408,8 @@ def get_yam_robot(
         arm_only_gravity: Retain the stock gripper model but exclude its actuator,
             calibration and commands from the gravity-only arm chain.
         arm_only_position: Exclude motor 7 and start native PD hold with zero_gravity_mode=False.
+        managed_gripper: Include the linear gripper with the same verified shutdown
+            and partial-enable cleanup as arm-only sessions. Never auto-clear faults.
         repair_motor_config: Whether startup may persist control-mode repairs.
         ethercat_bus: this arm's slice of an EtherCAT master shared with other arms, for an
             ``ecat:`` channel; :func:`get_yam_robots` opens it, after this arm's startup checks.
@@ -414,12 +417,16 @@ def get_yam_robot(
     if (arm_only_gravity and not zero_gravity_mode) or (arm_only_position and zero_gravity_mode):
         raise ValueError("Arm-only mode conflicts with zero_gravity_mode")
     arm_only = arm_only_gravity or arm_only_position
-    if arm_only and (
-        arm_type != ArmType.YAM or gripper_type != GripperType.LINEAR_4310
-        or repair_motor_config or enable_auto_recovery
-        or can_bus_factory is None or gripper_limits_override is not None
+    if arm_only and (managed_gripper or gripper_limits_override is not None):
+        raise ValueError("Arm-only control cannot operate a gripper")
+    if (arm_only or managed_gripper) and (
+        arm_type != ArmType.YAM
+        or gripper_type != GripperType.LINEAR_4310
+        or repair_motor_config
+        or enable_auto_recovery
+        or can_bus_factory is None
     ):
-        raise ValueError("Arm-only control requires stock YAM, explicit CAN and no recovery or repair")
+        raise ValueError("Managed control requires stock YAM, explicit CAN and no recovery or repair")
     if can_bus_factory is not None and (sim or channel.startswith(ETHERCAT_CHANNEL_PREFIX)
                                        or arm_type == ArmType.NO_ARM or gripper_type.is_teaching_handle):
         raise ValueError("can_bus_factory supports real CAN arms with motor grippers only")
@@ -584,7 +591,7 @@ def get_yam_robot(
             motor_chain_name="yam_real",
             bus_factory=can_bus_factory,
             repair_motor_config=repair_motor_config,
-            managed_gravity=arm_only,
+            managed_gravity=arm_only or managed_gripper,
             receive_mode=ReceiveMode.p16,
             start_thread=False,
             get_same_bus_device_driver=get_encoder_chain if with_teaching_handle else None,
@@ -680,7 +687,12 @@ def get_yam_robot(
             )
         return get_robot()
 
-    except BaseException:
+    except BaseException as startup_error:
         # Initialization may fail after the motor thread has started.
-        motor_chain.close()
+        try:
+            motor_chain.close()
+        except Exception as cleanup_error:
+            if managed_gripper or arm_only:
+                raise RuntimeError(f"Startup failed ({startup_error}). {cleanup_error}") from cleanup_error
+            raise
         raise

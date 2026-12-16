@@ -505,9 +505,12 @@ class DMChainCanInterface(MotorChain):
             self.start_thread_flag = False
             if start_thread:
                 self.start_thread()
-        except BaseException:
+        except BaseException as startup_error:
             if managed_gravity:
-                self.close()
+                try:
+                    self.close()
+                except Exception as cleanup_error:
+                    raise RuntimeError(f"Startup failed ({startup_error}). {cleanup_error}") from cleanup_error
             raise
 
     @property
@@ -567,8 +570,13 @@ class DMChainCanInterface(MotorChain):
             logger.info(f"Turning on motor_id: {motor_id}, motor_type: {motor_type}")
             time.sleep(0.003)
             if self._managed_gravity:
+                # A missing reply cannot tell us whether the enable reached this motor.
                 self._attempted_ids.append(motor_id)
-                motor_feedback.append(self.motor_interface.motor_on(motor_id, motor_type, clear_faults=False))
+                try:
+                    feedback = self.motor_interface.motor_on(motor_id, motor_type, clear_faults=False)
+                except AssertionError as error:
+                    raise RuntimeError(f"Motor {motor_id} enable unconfirmed: {error}") from error
+                motor_feedback.append(feedback)
             else:
                 motor_feedback.append(self.motor_interface.motor_on(motor_id, motor_type))
         self._update_absolute_positions(motor_feedback)
